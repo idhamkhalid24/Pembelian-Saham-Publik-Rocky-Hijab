@@ -1,6 +1,6 @@
 const SUPABASE_URL = 'https://ismjupxoiywttkrekmfg.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlzbWp1cHhvaXl3dHRrcmVrbWZnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzkyNzc4MDEsImV4cCI6MjA5NDg1MzgwMX0.WVwqEdkPQ_x9NWR8QXTm85mIAvN8d9V2FaMJ2NiAMC0';
-const MIDTRANS_WORKER_URL = 'https://midtrans-worker.alfajrihanif24.workers.dev';
+const EDGE_FUNCTION_BASE_URL = 'https://ulxirpihvpgcgmkontnp.supabase.co/functions/v1/rocky-notif';
 
 const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 const $ = (id) => document.getElementById(id);
@@ -200,86 +200,51 @@ window.promptBuyLot = function(catalogId, batchName, pricePerLot, maxLots) {
 async function processPurchase(name, phone, catalogId, batchName, lots, amount) {
   setBusy(true);
   try {
-    // 1. Cari atau buat Investor
-    let investorId = null;
-    
-    // Coba cari berdasar nama (ilike) atau nomor telepon
-    const { data: existing, error: errSearch } = await sb.from('investors')
-      .select('id')
-      .or(`name.ilike.${name},phone.eq.${phone}`)
-      .limit(1)
-      .maybeSingle();
-      
-    if (existing) {
-      investorId = existing.id;
-    } else {
-      // Buat baru jika belum ada
-      const { data: newInvestor, error: errCreate } = await sb.from('investors').insert([{
-        name: name,
-        phone: phone,
-        pin: 'PENDING'
-      }]).select('id').single();
-      
-      if (errCreate) throw new Error('Gagal membuat profil investor: ' + errCreate.message);
-      investorId = newInvestor.id;
-    }
-    
-    // 2. Buat Transaksi Pembelian
-    const { data: trx, error: errTrx } = await sb.from('investment_purchases').insert([{
-      investor_id: investorId,
-      catalog_id: catalogId,
-      lots: lots,
-      amount: amount,
-      payment_status: 'pending',
-      approval_status: 'waiting'
-    }]).select().single();
-    if (errTrx) throw errTrx;
-    
-    // 3. Request Snap Token
-    const res = await fetch(MIDTRANS_WORKER_URL, {
+    // Request Snap Token & catat order di backend (sekalian resolusi profil investor & harga lot)
+    const res = await fetch(`${EDGE_FUNCTION_BASE_URL}/create-investment-order`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        order_id: trx.id,
-        gross_amount: amount,
-        first_name: name,
-        phone: phone
+        investor_name: name,
+        investor_phone: phone,
+        catalog_id: catalogId,
+        lots,
+        amount,
+        batch_name: batchName,
       })
     });
-    
-    if (!res.ok) throw new Error('Gagal menghubungi server pembayaran');
-    const data = await res.json();
-    
-    if (!data.token) {
-      const errMsg = data.error_messages ? data.error_messages.join(', ') : JSON.stringify(data);
+
+    const data = await res.json().catch(() => ({}));
+    const snapToken = data.snap_token || data.token || '';
+    if (!res.ok || !snapToken) {
+      const errMsg = data.error || (data.error_messages ? data.error_messages.join(', ') : JSON.stringify(data));
       throw new Error('Gagal mendapatkan token Midtrans: ' + errMsg);
     }
-    
-    // 4. Update Snap Token di DB
-    await sb.from('investment_purchases').update({ midtrans_snap_token: data.token }).eq('id', trx.id);
-    
-    // 5. Tampilkan Popup Midtrans
+
+    // Tampilkan Popup Midtrans
     if (window.snap) {
-      window.snap.pay(data.token, {
+      window.snap.pay(snapToken, {
         onSuccess: async function(result) {
-          await sb.from('investment_purchases').update({ 
+          const matchOrderId = result?.order_id || data.order_id;
+          const upd = sb.from('investment_purchases').update({
             payment_status: 'paid',
-            midtrans_order_id: result.order_id,
+            midtrans_order_id: matchOrderId,
             paid_at: new Date().toISOString()
-          }).eq('id', trx.id);
+          });
+          await (data.purchase_id ? upd.eq('id', data.purchase_id) : upd.eq('midtrans_order_id', matchOrderId));
           toast('Pembayaran berhasil! Mengarahkan ke WhatsApp...');
-          
-          const waMsg = `Halo Admin, saya telah melakukan pembayaran investasi lot saham. Berikut datanya:\n\nNama: ${name}\nNo. WhatsApp: ${phone}\nBatch: ${batchName}\nJumlah: ${lots} lot\nTotal Bayar: ${rp(amount)}\n\n(Mohon lampirkan screenshot bukti pembayaran dari Midtrans di bawah ini)`;
+
+          const waMsg = `Halo Admin, saya telah melakukan pembayaran investasi lot saham. Berikut datanya:\n\nNama: ${name}\nNo. WhatsApp: ${phone}\nBatch: ${batchName}\nJumlah: ${lots} lot\nTotal Bayar: ${rp(data.amount || amount)}\n\n(Mohon lampirkan screenshot bukti pembayaran dari Midtrans di bawah ini)`;
           const waUrl = `https://wa.me/6285172107731?text=${encodeURIComponent(waMsg)}`;
-          
+
           setTimeout(() => { window.location.href = waUrl; }, 1500);
         },
         onPending: async function(result) {
           toast('Silakan selesaikan pembayaran. Mengarahkan ke WhatsApp...');
-          
-          const waMsg = `Halo Admin, saya sedang memproses pembayaran investasi lot saham. Berikut datanya:\n\nNama: ${name}\nNo. WhatsApp: ${phone}\nBatch: ${batchName}\nJumlah: ${lots} lot\nTotal Bayar: ${rp(amount)}\n\n(Mohon infokan jika butuh bantuan lebih lanjut)`;
+
+          const waMsg = `Halo Admin, saya sedang memproses pembayaran investasi lot saham. Berikut datanya:\n\nNama: ${name}\nNo. WhatsApp: ${phone}\nBatch: ${batchName}\nJumlah: ${lots} lot\nTotal Bayar: ${rp(data.amount || amount)}\n\n(Mohon infokan jika butuh bantuan lebih lanjut)`;
           const waUrl = `https://wa.me/6285172107731?text=${encodeURIComponent(waMsg)}`;
-          
+
           setTimeout(() => { window.location.href = waUrl; }, 1500);
         },
         onError: function(result) {
@@ -292,7 +257,7 @@ async function processPurchase(name, phone, catalogId, batchName, lots, amount) 
     } else {
       toast('Sistem Midtrans belum siap, mohon refresh halaman.', true);
     }
-    
+
   } catch(e) {
     console.error(e);
     toast(e.message || 'Terjadi kesalahan sistem', true);
